@@ -1,15 +1,35 @@
 import { assets } from '@/assets/assets'
 import Image from 'next/image'
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import Prism from 'prismjs'
 import toast from 'react-hot-toast'
 
 const Message = ({ role, content }) => {
+  const contentRef = useRef(null)
+  const [formatReady, setFormatReady] = useState(false)
 
+  // 防抖的 Prism 高亮，避免流式输出时频繁触发
   useEffect(() => {
-    Prism.highlightAll()
-  }, [content])
+    if (role === 'user') {
+      setFormatReady(true)
+      return
+    }
+    // 先标记未就绪，等内容稳定后再高亮
+    setFormatReady(false)
+    const timer = setTimeout(() => {
+      if (contentRef.current) {
+        // 只高亮当前组件内的 code，避免全局扫描
+        const codeBlocks = contentRef.current.querySelectorAll('pre code')
+        codeBlocks.forEach((block) => {
+          Prism.highlightElement(block)
+        })
+      }
+      setFormatReady(true)
+    }, 80) // 防抖 80ms，流式输出时不会每次更新都高亮
+
+    return () => clearTimeout(timer)
+  }, [content, role])
 
   const copyMessage = () => {
     navigator.clipboard.writeText(content)
@@ -49,7 +69,7 @@ const Message = ({ role, content }) => {
               (
                 <>
                   <Image src={assets.logo_icon} alt="" className='h-9 w-9 p-1 border border-white/15 rounded-full' />
-                  <div className='space-y-4 w-full overflow-scroll'>
+                  <div ref={contentRef} className={`space-y-4 w-full overflow-hidden ${formatReady ? '' : 'opacity-95'}`}>
                     <Markdown>{content}</Markdown>
                   </div>
                 </>

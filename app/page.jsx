@@ -9,16 +9,12 @@ import { useEffect, useRef, useState } from "react";
 export default function Home() {
 
   const [expand, setExpand] = useState(false)
-  const [messages, setMessages] = useState([])
   const [isLoading, setIsLoading] = useState(false)
   const { selectedChat } = useAppContext()
   const containerRef = useRef(null)
 
-  useEffect(() => {
-    if (selectedChat) {
-      setMessages(selectedChat.messages)
-    }
-  }, [selectedChat])
+  // 直接使用 selectedChat?.messages，避免中间副本导致的数据不一致
+  const messages = selectedChat?.messages ?? []
 
   useEffect(() => {
     if (containerRef.current) {
@@ -54,9 +50,9 @@ export default function Home() {
               <div ref={containerRef}
                 className="relative flex flex-col items-center justify-start w-full mt-20 max-h-screen overflow-y-auto">
                 <p className="fixed top-8 border border-transparent hover:border-gray-500/50 py-1 px-2 rounded-lg font-semibold mb-6">
-                  {selectedChat.name}</p>
+                  {selectedChat?.name}</p>
                 {messages.map((msg, index) => (
-                  <Message role={msg.role} content={msg.content} key={index} />
+                  <Message role={msg.role} content={msg.content} key={`${msg.timestamp || index}-${index}`} />
                 ))}
                 {
                   isLoading && (

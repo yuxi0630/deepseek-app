@@ -17,10 +17,13 @@ const PromptBox = ({ isLoading, setIsLoading }) => {
   }
   const sendPrompt = async (e) => {
     const promptCopy = prompt;
+    // 缓存当前 chatId，避免发送过程中切换对话导致消息写到错误的 chat
+    const currentChatId = selectedChat?._id;
     try {
       e.preventDefault();
       if (!user) return toast.error('Login to send message');
       if (isLoading) return toast.error('Wait for the previous prompt response');
+      if (!currentChatId) return toast.error('Please select a chat first');
       setIsLoading(true)
       setPrompt('')
 
@@ -29,48 +32,77 @@ const PromptBox = ({ isLoading, setIsLoading }) => {
         content: promptCopy,
         timestamp: Date.now(),
       }
-      setChats((prevChats) => prevChats.map((chat) => chat._id === selectedChat._id ? {
+
+      // 同时更新 chats 和 selectedChat，保持数据一致
+      setChats((prevChats) => prevChats.map((chat) => chat._id === currentChatId ? {
         ...chat,
         messages: [...chat.messages, userPrompt]
       } : chat
       ))
 
-      setSelectedChat((prev) => ({
-        ...prev,
-        messages: [...(prev?.messages ?? []), userPrompt]
-      }))
-      const { data } = await axios.post('/api/chat/ai', {
-        chatId: selectedChat._id,
-        prompt
+      setSelectedChat((prev) => {
+        if (!prev || prev._id !== currentChatId) return prev;
+        return {
+          ...prev,
+          messages: [...(prev.messages ?? []), userPrompt]
+        }
       })
-      if (data.success) {
-        setChats((prevChats) => prevChats.map((chat) => chat._id === selectedChat._id ?
-          { ...chat, messages: [...chat.messages, data.data] } : chat))
 
+      const { data } = await axios.post('/api/chat/ai', {
+        chatId: currentChatId,
+        prompt: promptCopy
+      })
+
+      if (data.success) {
         const message = data.data.content;
         const messageTokens = message.split("");
-        let assistantMessage = {
+        const assistantMessage = {
           role: 'assistant',
-          content: " ",
+          content: "",
           timestamp: Date.now(),
         }
-        setSelectedChat((prev) => ({
-          ...prev,
-          messages: [...(prev?.messages ?? []), assistantMessage],
-        }))
+
+        // 先往 chats 和 selectedChat 中添加空的 AI 消息占位
+        setChats((prevChats) => prevChats.map((chat) => chat._id === currentChatId ?
+          { ...chat, messages: [...chat.messages, { ...assistantMessage }] } : chat))
+
+        setSelectedChat((prev) => {
+          if (!prev || prev._id !== currentChatId) return prev;
+          return {
+            ...prev,
+            messages: [...(prev.messages ?? []), { ...assistantMessage }],
+          }
+        })
+
+        // 流式输出，同时同步更新 chats 和 selectedChat
         for (let i = 0; i < messageTokens.length; i++) {
+          const currentContent = messageTokens.slice(0, i + 1).join("");
+          const isLast = i === messageTokens.length - 1;
+
           setTimeout(() => {
-            assistantMessage.content = messageTokens.slice(0, i + 1).join(" ");
+            const updatedMsg = { ...assistantMessage, content: currentContent };
+
+            setChats((prevChats) => prevChats.map((chat) => {
+              if (chat._id !== currentChatId) return chat;
+              const newMessages = [...chat.messages];
+              newMessages[newMessages.length - 1] = updatedMsg;
+              return { ...chat, messages: newMessages };
+            }))
+
             setSelectedChat((prev) => {
-              if (!prev) return prev;
-              const updatedMessages = [
-                ...prev.messages.slice(0, -1),
-                assistantMessage
-              ]
-              return { ...prev, messages: updatedMessages }
+              if (!prev || prev._id !== currentChatId) return prev;
+              const newMessages = [...prev.messages];
+              newMessages[newMessages.length - 1] = updatedMsg;
+              return { ...prev, messages: newMessages }
             })
-          }, i * 100)
+
+            // 流式结束后关闭 loading
+            if (isLast) {
+              setIsLoading(false);
+            }
+          }, i * 15)
         }
+        return; // 提前 return，避免 finally 中提前关闭 loading
       } else {
         toast.error(data.message);
         setPrompt(promptCopy);
@@ -79,7 +111,8 @@ const PromptBox = ({ isLoading, setIsLoading }) => {
       toast.error(error.message);
       setPrompt(promptCopy);
     } finally {
-      setIsLoading(false);
+      // 仅在失败或非流式场景下关闭 loading
+      setIsLoading((prev) => prev ? false : prev);
     }
   }
 

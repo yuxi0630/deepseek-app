@@ -15,8 +15,19 @@ export async function POST() {
       name: "New Chat",
     };
     await connectDB();
-    await Chat.create(chatData);
-    return NextResponse.json({ success: true, message: "Chat created successfully" })
+    const newChat = await Chat.create(chatData);
+    // 返回新建的 chat，让前端能立即选中它，而不是等异步刷新列表再排序猜
+    return NextResponse.json({
+      success: true,
+      message: "Chat created successfully",
+      chat: {
+        _id: newChat._id,
+        name: newChat.name,
+        messages: newChat.messages,
+        createdAt: newChat.createdAt,
+        updatedAt: newChat.updatedAt,
+      }
+    })
   } catch (error) {
     return NextResponse.json({ success: false, message: error.message });
   }

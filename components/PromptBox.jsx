@@ -19,103 +19,182 @@ const PromptBox = ({ isLoading, setIsLoading }) => {
     const promptCopy = prompt;
     const currentChatId = selectedChatIdRef.current || selectedChat?._id;
     try {
-      e.preventDefault();
+      e?.preventDefault?.();
       if (!user) return toast.error('Login to send message');
       if (isCreatingChat) return toast.error('New chat is being prepared, please wait...');
       if (isLoading) return toast.error('Wait for the previous prompt response');
       if (!currentChatId) return toast.error('Please select a chat first');
-      setIsLoading(true)
-      setPrompt('')
 
-      const userPrompt = {
-        role: 'user',
-        content: promptCopy,
-        timestamp: Date.now(),
-      }
+      setIsLoading(true);
+      setPrompt('');
 
-      setChats((prevChats) => prevChats.map((chat) => chat._id === currentChatId ? {
-        ...chat,
-        messages: [...chat.messages, userPrompt]
-      } : chat
-      ))
-
+      // ===== 1) 先插入用户消息（乐观更新）=====
+      const userPrompt = { role: 'user', content: promptCopy, timestamp: Date.now() };
+      setChats((prevChats) => prevChats.map((chat) =>
+        chat._id === currentChatId ? { ...chat, messages: [...chat.messages, userPrompt] } : chat
+      ));
       setSelectedChat((prev) => {
         if (!prev || prev._id !== currentChatId) return prev;
-        return {
-          ...prev,
-          messages: [...(prev.messages ?? []), userPrompt]
+        return { ...prev, messages: [...(prev.messages ?? []), userPrompt] };
+      });
+
+      // ===== 2) 插入 assistant 占位消息，用临时 __id 精准定位后续更新 =====
+      const placeholderId = `assistant-${Date.now()}`;
+      const assistantPlaceholder = {
+        role: 'assistant',
+        content: '',
+        timestamp: Date.now(),
+        __id: placeholderId,
+      };
+      setChats((prevChats) => prevChats.map((chat) =>
+        chat._id === currentChatId ? { ...chat, messages: [...chat.messages, assistantPlaceholder] } : chat
+      ));
+      setSelectedChat((prev) => {
+        if (!prev || prev._id !== currentChatId) return prev;
+        return { ...prev, messages: [...(prev.messages ?? []), assistantPlaceholder] };
+      });
+
+      // ===== 3) 发起 SSE 流式 fetch 请求 =====
+      const resp = await fetch('/api/chat/ai', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId: currentChatId, prompt: promptCopy }),
+      });
+
+      if (!resp.ok) {
+        // 非 2xx：尝试解析后端返回的 JSON 报错信息
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const errData = await resp.json();
+          msg = errData.message || errData.error || msg;
+        } catch (_) { /* ignore */ }
+        throw new Error(msg);
+      }
+
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (!contentType.includes('text/event-stream')) {
+        // 后端意外返回非 SSE，兜底解析
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.message || errData.error || '流式请求失败');
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let accContent = '';
+      let finalChatName = null;
+      let gotError = null;
+
+      // ===== 4) 循环读取字节流，解析 SSE 事件帧 =====
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+
+          const dataLines = rawEvent
+            .split('\n')
+            .filter((l) => l.startsWith('data:'))
+            .map((l) => l.slice(5).trim());
+
+          for (const line of dataLines) {
+            if (!line) continue;
+            try {
+              const payload = JSON.parse(line);
+
+              if (payload.error) {
+                gotError = payload.error;
+                continue;
+              }
+              if (payload.delta) {
+                accContent += payload.delta;
+                // 用 placeholderId 精准更新那条占位消息的 content
+                setChats((prevChats) => prevChats.map((chat) => {
+                  if (chat._id !== currentChatId) return chat;
+                  const newMsgs = chat.messages.map((m) =>
+                    m.__id === placeholderId ? { ...m, content: accContent } : m
+                  );
+                  return { ...chat, messages: newMsgs };
+                }));
+                setSelectedChat((prev) => {
+                  if (!prev || prev._id !== currentChatId) return prev;
+                  const newMsgs = prev.messages.map((m) =>
+                    m.__id === placeholderId ? { ...m, content: accContent } : m
+                  );
+                  return { ...prev, messages: newMsgs };
+                });
+              }
+              if (payload.done && payload.chatName) {
+                finalChatName = payload.chatName;
+              }
+            } catch (parseErr) {
+              console.warn('[SSE] payload parse fail:', line, parseErr);
+            }
+          }
         }
-      })
+      }
 
-      const { data } = await axios.post('/api/chat/ai', {
-        chatId: currentChatId,
-        prompt: promptCopy
-      })
-
-      if (data.success) {
-        const message = data.data.content;
-        const newChatName = data.chatName; // 后端返回的自动生成标题
-        const messageTokens = message.split("");
-        const assistantMessage = {
-          role: 'assistant',
-          content: "",
-          timestamp: Date.now(),
-        }
-
-        setChats((prevChats) => prevChats.map((chat) => chat._id === currentChatId ?
-          { ...chat, name: newChatName || chat.name, messages: [...chat.messages, { ...assistantMessage }] } : chat))
-
+      // ===== 5) 流结束：清理临时 __id 字段、如果有新标题则同步并刷新列表 =====
+      const stripTempId = (m) => {
+        const { __id, ...rest } = m;
+        return rest;
+      };
+      if (finalChatName) {
+        setChats((prevChats) => prevChats.map((chat) =>
+          chat._id !== currentChatId ? chat : {
+            ...chat,
+            name: finalChatName,
+            messages: chat.messages.map(stripTempId),
+          }
+        ));
         setSelectedChat((prev) => {
           if (!prev || prev._id !== currentChatId) return prev;
           return {
             ...prev,
-            name: newChatName || prev.name,
-            messages: [...(prev.messages ?? []), { ...assistantMessage }],
-          }
-        })
+            name: finalChatName,
+            messages: prev.messages.map(stripTempId),
+          };
+        });
 
-        // 流式输出，同时同步更新 chats 和 selectedChat
-        for (let i = 0; i < messageTokens.length; i++) {
-          const currentContent = messageTokens.slice(0, i + 1).join("");
-          const isLast = i === messageTokens.length - 1;
-
-          setTimeout(() => {
-            const updatedMsg = { ...assistantMessage, content: currentContent };
-
-            setChats((prevChats) => prevChats.map((chat) => {
-              if (chat._id !== currentChatId) return chat;
-              const newMessages = [...chat.messages];
-              newMessages[newMessages.length - 1] = updatedMsg;
-              return { ...chat, name: newChatName || chat.name, messages: newMessages };
-            }))
-
-            setSelectedChat((prev) => {
-              if (!prev || prev._id !== currentChatId) return prev;
-              const newMessages = [...prev.messages];
-              newMessages[newMessages.length - 1] = updatedMsg;
-              return { ...prev, name: newChatName || prev.name, messages: newMessages }
-            })
-
-            // 流式结束后关闭 loading，并刷新侧边栏 chats 列表让新标题生效
-            if (isLast) {
-              setIsLoading(false);
-              // 如果检测到后端更新了 chatName，刷新一次列表（保证侧边栏排序+name正确）
-              if (newChatName) {
-                fetchUsersChats();
-              }
-            }
-          }, i * 15)
-        }
-        return;
       } else {
-        toast.error(data.message);
-        setPrompt(promptCopy);
+        // 没有标题变更也需要把 __id 清掉
+        setChats((prevChats) => prevChats.map((chat) =>
+          chat._id !== currentChatId ? chat : {
+            ...chat,
+            messages: chat.messages.map(stripTempId),
+          }
+        ));
+        setSelectedChat((prev) => {
+          if (!prev || prev._id !== currentChatId) return prev;
+          return { ...prev, messages: prev.messages.map(stripTempId) };
+        });
       }
+
+      if (gotError) throw new Error(gotError);
     } catch (error) {
-      toast.error(error.message);
+      toast.error(error.message || String(error));
       setPrompt(promptCopy);
+      // 出错清理掉空的 assistant 占位消息
+      if (currentChatId) {
+        setChats((prevChats) => prevChats.map((chat) =>
+          chat._id !== currentChatId ? chat : {
+            ...chat,
+            messages: chat.messages.filter((m) => !m.__id),
+          }
+        ));
+        setSelectedChat((prev) => {
+          if (!prev || prev._id !== currentChatId) return prev;
+          return { ...prev, messages: prev.messages.filter((m) => !m.__id) };
+        });
+      }
     } finally {
-      setIsLoading((prev) => prev ? false : prev);
+      setIsLoading(false);
     }
   }
 

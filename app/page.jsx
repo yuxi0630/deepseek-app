@@ -54,21 +54,16 @@ export default function Home() {
                 {messages.map((msg, index) => (
                   <Message role={msg.role} content={msg.content} key={`${msg.timestamp || index}-${index}`} />
                 ))}
+                {}
                 {
-                  isLoading && (
+                  isLoading && (messages.length === 0 || messages[messages.length - 1]?.role !== 'assistant') && (
                     <div className="flex gap-4 max-w-3xl w-full py-3">
                       <Image src={assets.logo_icon} alt="Logo"
                         className="h-9 w-9 p-1 border border-white/15 rounded-full" />
                       <div className="loader flex justify-center items-center gap-1" >
-                        <div className="w-1 h-1 rounded-full bg-white animate-bounce">
-
-                        </div>
-                        <div className="w-1 h-1 rounded-full bg-white animate-bounce">
-
-                        </div>
-                        <div className="w-1 h-1 rounded-full bg-white animate-bounce">
-
-                        </div>
+                        <div className="w-1 h-1 rounded-full bg-white animate-bounce" />
+                        <div className="w-1 h-1 rounded-full bg-white animate-bounce" />
+                        <div className="w-1 h-1 rounded-full bg-white animate-bounce" />
                       </div>
                     </div>
                   )

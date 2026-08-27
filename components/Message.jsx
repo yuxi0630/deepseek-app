@@ -132,7 +132,16 @@ const Message = ({ role, content }) => {
               (
                 <>
                   <Image src={assets.logo_icon} alt="" className='h-9 w-9 p-1 border border-white/15 rounded-full' />
-                  <div ref={contentRef} className={`space-y-4 w-full overflow-hidden markdown-body ${formatReady ? '' : 'opacity-95'}`}>
+                  {/* ✅ 流式开始但第一个字还没到（占位消息 content 为空）：显示三点打字动画 */}
+                  {!content && (
+                    <div className="flex justify-center items-center gap-1 py-2">
+                      <span className="w-1.5 h-1.5 rounded-full bg-white/70 animate-bounce" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-white/70 animate-bounce" style={{ animationDelay: '150ms' }} />
+                      <span className="w-1.5 h-1.5 rounded-full bg-white/70 animate-bounce" style={{ animationDelay: '300ms' }} />
+                    </div>
+                  )}
+                  {content && (
+                    <div ref={contentRef} className={`space-y-4 w-full overflow-hidden markdown-body ${formatReady ? '' : 'opacity-95'}`}>
                     <Markdown
                       remarkPlugins={[remarkGfm]}
                       components={{
@@ -202,6 +211,7 @@ const Message = ({ role, content }) => {
                       {safeContent}
                     </Markdown>
                   </div>
+                  )}
                 </>
               )
           }

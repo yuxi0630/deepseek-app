@@ -1,8 +1,9 @@
 export const maxDuration = 60;
+export const dynamic = 'force-dynamic';
+
 import connectDB from "@/config/db";
 import Chat from "@/models/Chat";
 import { auth } from "@clerk/nextjs/server";
-import { NextResponse } from "next/server";
 import OpenAI from "openai";
 
 const openai = new OpenAI({
@@ -12,76 +13,129 @@ const openai = new OpenAI({
 
 export async function POST(req) {
   try {
-    const { userId } = await auth()
+    const { userId } = await auth();
     const { chatId, prompt } = await req.json();
     if (!userId) {
-      return NextResponse.json({ success: false, message: "User not authenticated" });
+      return new Response(JSON.stringify({ error: "User not authenticated" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
     }
+
     await connectDB();
-    const data = await Chat.findOne({ userId, _id: chatId })
-    if (!data) {
-      return NextResponse.json({ success: false, message: "Chat not found" });
+    const chat = await Chat.findOne({ userId, _id: chatId });
+    if (!chat) {
+      return new Response(JSON.stringify({ error: "Chat not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
     }
 
-    // ✅ 关键修复：记录 push 用户消息之前的原始消息数，用它判断是不是第一轮
-    const initialMessageCount = data.messages.length;
-    // 判断是否是默认名（兼容大小写/首尾空格，未来改中文默认名也能兼容）
-    const isDefaultName = data.name.trim().toLowerCase() === "new chat" || data.name.trim() === "";
+    const initialMessageCount = chat.messages.length;
+    const isDefaultName = chat.name.trim().toLowerCase() === "new chat" || chat.name.trim() === "";
 
-    console.log("[AutoTitle] chatId:", chatId, "initialMessages:", initialMessageCount, "currentName:", JSON.stringify(data.name), "isDefaultName:", isDefaultName);
+    // 先写入用户消息 + 空的 assistant 占位消息
+    const userMsg = { role: "user", content: prompt, timestamp: Date.now() };
+    chat.messages.push(userMsg);
+    const assistantMsg = { role: "assistant", content: "", timestamp: Date.now() };
+    chat.messages.push(assistantMsg);
 
-    const userPrompt = {
-      role: "user",
-      content: prompt,
-      timestamp: Date.now(),
-    };
-    data.messages.push(userPrompt);
-    const completion = await openai.chat.completions.create({
-      messages: [{ role: "user", content: prompt }],
+    // 发起真正的流式请求
+    const stream = await openai.chat.completions.create({
       model: "deepseek-v4-flash",
-      store: true
+      messages: [{ role: "user", content: prompt }],
+      stream: true,
+      store: true,
     });
-    const message = completion.choices[0].message;
-    message.timestamp = Date.now();
-    data.messages.push(message);
 
-    // ===== 自动生成对话标题（第一轮对话 & 默认名时触发）=====
-    // ✅ 修复：用 initialMessageCount === 0 代替 length===2，更可靠
-    if (initialMessageCount === 0 && isDefaultName) {
-      try {
-        console.log("[AutoTitle] Triggering auto-title for prompt:", prompt.slice(0, 30));
-        const titlePrompt = [
-          { role: "system", content: "You are a helpful assistant that generates conversation titles." },
-          {
-            role: "user",
-            content: `请根据以下用户的问题，生成一个不超过10个字的简短对话标题，直接输出标题内容，不要加引号、不要加序号、不要加任何前缀后缀、不要解释。\n\n用户问题：${prompt}`
+    const encoder = new TextEncoder();
+    const readable = new ReadableStream({
+      async start(controller) {
+        // 先推一个 start 事件（可选，便于前端知道连接已建立）
+        controller.enqueue(encoder.encode(`event: start\ndata: {}\n\n`));
+
+        try {
+          // ===== 1) 边收 chunk 边推送 delta =====
+          for await (const chunk of stream) {
+            const delta = chunk.choices?.[0]?.delta?.content ?? "";
+            if (!delta) continue;
+            assistantMsg.content += delta;
+            const payload = JSON.stringify({ delta, done: false });
+            controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
           }
-        ];
-        const titleCompletion = await openai.chat.completions.create({
-          messages: titlePrompt,
-          model: "deepseek-v4-flash",
-          max_tokens: 20,
-          temperature: 0.3,
-          store: true
-        });
-        let title = titleCompletion.choices[0].message.content.trim();
-        // 清理可能残留的引号、换行、句号等
-        title = title.replace(/^["'《「\s]+|["'》」\s。！？.!?]+$/g, "").slice(0, 20);
-        if (title.length > 0) {
-          data.name = title;
-          console.log("[AutoTitle] New title generated:", title);
-        }
-      } catch (titleError) {
-        // 生成标题失败不影响主流程，保留默认名即可
-        console.warn("[AutoTitle] Generation failed:", titleError.message);
-      }
-    } else {
-      console.log("[AutoTitle] Skipped.", { initialMessageCount, isDefaultName, name: data.name });
-    }
 
-    await data.save();
-    return NextResponse.json({ success: true, data: message, chatName: data.name })
+          // ===== 2) 流结束：处理自动命名 + 存库 =====
+          let finalChatName = chat.name;
+          if (initialMessageCount === 0 && isDefaultName) {
+            try {
+              const titleCompletion = await openai.chat.completions.create({
+                model: "deepseek-v4-flash",
+                max_tokens: 20,
+                temperature: 0.3,
+                store: true,
+                messages: [
+                  { role: "system", content: "You are a helpful assistant that generates conversation titles." },
+                  {
+                    role: "user",
+                    content: `请根据以下用户的问题，生成一个不超过10个字的简短对话标题，直接输出标题内容，不要加引号、不要加序号、不要加任何前缀后缀、不要解释。\n\n用户问题：${prompt}`,
+                  },
+                ],
+              });
+              let title = titleCompletion.choices[0].message.content.trim();
+              title = title.replace(/^["'《「\s]+|["'》」\s。！？.!?]+$/g, "").slice(0, 20);
+              if (title) {
+                chat.name = title;
+                finalChatName = title;
+              }
+            } catch (_) { /* 命名失败不影响主流程 */ }
+          }
+
+          chat.messages = (chat.messages || [])
+            .filter((m) => m != null)
+            .map((m) => {
+              const rawContent = typeof m.content === 'string' ? m.content : '';
+              return {
+                role: typeof m.role === 'string' && m.role.trim() ? m.role : 'assistant',
+                content: rawContent === '' ? '\u200B' : rawContent,
+                timestamp: typeof m.timestamp === 'number' && !Number.isNaN(m.timestamp) ? m.timestamp : Date.now(),
+              };
+            });
+          // name 字段也兜底：避免极端情况下空串卡 required
+          if (typeof chat.name !== 'string' || chat.name.trim() === '') {
+            chat.name = 'New Chat';
+          }
+          await chat.save();
+
+          // 推送 done 事件，带上最终标题
+          const donePayload = JSON.stringify({
+            delta: "",
+            done: true,
+            chatName: finalChatName,
+            totalChars: assistantMsg.content.length,
+          });
+          controller.enqueue(encoder.encode(`data: ${donePayload}\n\n`));
+          controller.close();
+        } catch (err) {
+          console.error("[SSE] stream error:", err);
+          const errPayload = JSON.stringify({ error: err.message, done: true });
+          controller.enqueue(encoder.encode(`data: ${errPayload}\n\n`));
+          controller.close();
+        }
+      },
+    });
+
+    return new Response(readable, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
   } catch (error) {
-    return NextResponse.json({ success: false, error: error.message });
+    return new Response(
+      JSON.stringify({ error: error.message, done: true }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 }

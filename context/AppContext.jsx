@@ -62,7 +62,6 @@ export const AppContextProvider = ({ children }) => {
         }
       })
       if (data.success) {
-        console.log(data.data);
         const list = [...data.data];
         list.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
         setChats(list)
@@ -85,7 +84,6 @@ export const AppContextProvider = ({ children }) => {
             selectedChatIdRef.current = next?._id ?? null;
             return next;
           });
-          console.log(list[0]);
         }
       } else {
         toast.error(data.message)
@@ -95,10 +93,10 @@ export const AppContextProvider = ({ children }) => {
     }
   }
   useEffect(() => {
-    if (user) {
+    if (user?.id) {
       fetchUsersChats();
     }
-  }, [user])
+  }, [user?.id])
 
   const value = {
     user,
